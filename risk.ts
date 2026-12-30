@@ -1,53 +1,78 @@
-/*
- * BRAKES · position size, stop and take‑profit.
- * The size is calculated from recent volatility so every trade risks the same
- * share of capital.  The stop is set at 0.5 % of the entry price and the
- * take‑profit at 1 % (or when the EMA reverses – handled elsewhere).
- * A helper is provided to enforce a daily loss limit.
- */
 import type { Snapshot } from "./racer.js";
 import type { Signal } from "./signal.js";
+import type { Regime } from "./regime.js";
 
-/**
- * Calculate the volatility of the last N candles as the average range
- * (high‑low) relative to the close price.  A higher volatility means a
- * smaller position size to keep the risk per trade constant.
- */
-function volatility(candles: Snapshot["candles"]): number {
-  const N = 20;
-  const recent = candles.slice(-N);
-  if (recent.length < N) return 0.02; // fallback volatility
-  const ranges = recent.map(c => (c.h - c.l) / c.c);
-  const avg = ranges.reduce((a, b) => a + b, 0) / ranges.length;
-  return avg;
-}
+function atr(
+  candles: Snapshot["candles"],
+  period = 20
+): number {
+  if (candles.length < period + 1) return 0;
 
-/**
- * Size and stops for a trade.
- * @param snap   Market snapshot.
- * @param sig    Signal produced by the signal module.
- * @returns      size, stop and take‑profit prices.
- */
-export function sizeAndStops(snap: Snapshot, sig: Signal): { size: number; stop: number; take: number } {
-  const last = snap.candles[snap.candles.length - 1].c;
-  const dir = sig.bias === "long" ? 1 : -1;
-  const vol = volatility(snap.candles) || 0.02; // avoid division by zero
-  // risk 10 % of equity per trade – size is expressed as a fraction of equity
-  const size = 0.10 / vol;
-  const stop = last * (1 - 0.005 * dir);
-  const take = last * (1 + 0.010 * dir);
-  return { size, stop, take };
-}
+  let sum = 0;
 
-/**
- * Check whether the daily loss limit has been reached.
- * @param equity          Current equity.
- * @param lossSoFar       Loss accumulated today.
- * @param limitPercent    Daily loss limit as a percentage of equity (e.g. 0.05 for 5 %).
- * @throws Error if the limit is exceeded.
- */
-export function enforceDailyLossLimit(equity: number, lossSoFar: number, limitPercent = 0.05): void {
-  if (lossSoFar / equity > limitPercent) {
-    throw new Error("Daily loss limit exceeded – staying out for the rest of the day");
+  for (let i = candles.length - period; i < candles.length; i++) {
+    const current = candles[i];
+    const previous = candles[i - 1];
+
+    const tr = Math.max(
+      current.h - current.l,
+      Math.abs(current.h - previous.c),
+      Math.abs(current.l - previous.c)
+    );
+
+    sum += tr;
   }
+
+  return sum / period;
+}
+
+export function sizeAndStops(
+  snap: Snapshot,
+  sig: Signal,
+  regime: Regime
+): { size: number; stop: number; take: number } {
+  const candles = snap.candles;
+
+  if (candles.length < 21) {
+    return { size: 0, stop: 0, take: 0 };
+  }
+
+  const lastClose = candles[candles.length - 1].c;
+  const atrValue = atr(candles);
+
+  if (
+    !Number.isFinite(lastClose) ||
+    lastClose <= 0 ||
+    !Number.isFinite(atrValue) ||
+    atrValue <= 0
+  ) {
+    return { size: 0, stop: lastClose, take: lastClose };
+  }
+
+  const baseSize = 0.18 + sig.strength * 0.35;
+
+  let volatilityFactor = 1;
+
+  if (regime === "volatile") volatilityFactor = 0.55;
+  else if (regime === "ranging") volatilityFactor = 0.80;
+  else if (regime === "unknown") volatilityFactor = 0.65;
+
+  const atrPct = atrValue / lastClose;
+
+  if (atrPct >= 0.02) volatilityFactor *= 0.75;
+
+  const size = Math.max(
+    0,
+    Math.min(0.60, baseSize * volatilityFactor)
+  );
+
+  const direction = sig.bias === "long" ? 1 : -1;
+
+  const stopDistance = atrValue * 1.5;
+  const takeDistance = atrValue * 2;
+
+  const stop = lastClose - direction * stopDistance;
+  const take = lastClose + direction * takeDistance;
+
+  return { size, stop, take };
 }
