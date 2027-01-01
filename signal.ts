@@ -1,79 +1,30 @@
 import type { Snapshot } from "./racer.js";
-import type { Regime } from "./regime.js";
+import { structure,type Regime } from "./regime.js";
 
-export type Signal = {
-  bias: "long" | "short" | "flat";
-  strength: number;
-  reason: string;
-};
-
-function ema(values: number[], period: number): number {
-  if (values.length < period) return 0;
-  const k = 2 / (period + 1);
-  let result = values[0];
-  for (let i = 1; i < values.length; i++) result = values[i] * k + result * (1 - k);
-  return result;
-}
-
-function calculateRsi(values: number[], period = 14): number {
-  if (values.length <= period) return 50;
-  let gains = 0;
-  let losses = 0;
-  for (let i = values.length - period; i < values.length; i++) {
-    const change = values[i] - values[i - 1];
-    if (change > 0) gains += change;
-    else losses -= change;
+export type Signal={bias:"long"|"short"|"flat";strength:number;reason:string;exit?:boolean};
+export function signal(s:Snapshot,regime:Regime):Signal {
+  const neutral=(reason:string,exit=true):Signal=>({bias:"flat",strength:0,reason,exit});
+  const f=structure(s);
+  if(!f||regime==="unknown")return neutral("Need 52 closed 4h candles",false);
+  if(regime==="shock")return neutral("Volatility shock");
+  const b=s.candles,c=b.at(-1)!,prev=b.at(-2)!;
+  const funding=Number(s.funding??0),longOK=!Number.isFinite(funding)||funding<=.0007,shortOK=!Number.isFinite(funding)||funding>=-.0007;
+  const distance=(c.c-f.base)/f.atr;
+  const impulse=(c.c-b.at(-4)!.c)/f.atr;
+  const bandStrength=Math.min(1,Math.abs(f.fast-f.base)/f.atr);
+  const emit=(bias:"long"|"short",strength:number,reason:string):Signal=>({bias,strength:Math.max(0,Math.min(1,strength)),reason});
+  // Follow the midpoint band only when location and short impulse agree.
+  // A pullback may qualify when its close resumes above the fast midpoint.
+  if(regime==="bull"&&c.c>=f.fast&&impulse>-.20&&distance<3.0&&longOK)
+    return emit("long",.38+.35*bandStrength+.12*Math.min(1,Math.max(0,impulse)),"4h midpoint-band bullish continuation");
+  if(regime==="bear"&&c.c<=f.fast&&impulse<.20&&distance>-3.0&&shortOK)
+    return emit("short",.38+.35*bandStrength+.12*Math.min(1,Math.max(0,-impulse)),"4h midpoint-band bearish continuation");
+  // Transitional cross of fast/base midpoints, confirmed by a directional close.
+  if(regime==="balance"&&Math.abs(f.upper-f.lower)<1.4*f.atr){
+    if(f.prevFast<=f.prevBase&&f.fast>f.base&&c.c>prev.c&&c.c>f.fast&&longOK)
+      return emit("long",.48,"4h compact-band bullish transition");
+    if(f.prevFast>=f.prevBase&&f.fast<f.base&&c.c<prev.c&&c.c<f.fast&&shortOK)
+      return emit("short",.48,"4h compact-band bearish transition");
   }
-  if (losses === 0) return gains === 0 ? 50 : 100;
-  if (gains === 0) return 0;
-  const rs = gains / losses;
-  return 100 - 100 / (1 + rs);
-}
-
-export function signal(snap: Snapshot, regime: Regime): Signal {
-  const candles = snap.candles;
-  if (candles.length < 30) {
-    return { bias: "flat", strength: 0, reason: "Not enough closed 4h candles." };
-  }
-
-  const closes = candles.map(c => c.c);
-  const price = closes[closes.length - 1];
-  if (!Number.isFinite(price) || price <= 0 || closes.some(c => !Number.isFinite(c) || c <= 0)) {
-    return { bias: "flat", strength: 0, reason: "Invalid market data." };
-  }
-
-  const ema8 = ema(closes.slice(-40), 8);
-  const ema21 = ema(closes.slice(-40), 21);
-  const rsi = calculateRsi(closes, 14);
-  const momentum = (price - closes[closes.length - 4]) / closes[closes.length - 4];
-  const spread = Math.abs(ema8 - ema21) / price;
-
-  // Avoid fresh entries in a highly unstable regime, but don't force a trade.
-  if (regime === "volatile") {
-    return { bias: "flat", strength: 0, reason: `Volatility filter active; RSI ${rsi.toFixed(1)}.` };
-  }
-
-  if (ema8 > ema21 && price > ema8 && rsi >= 50 && rsi <= 74 && momentum > 0.001) {
-    const strength = Math.min(1, 0.55 + spread * 18 + Math.min(momentum, 0.03) * 4);
-    return {
-      bias: "long",
-      strength,
-      reason: `4h uptrend: EMA8 > EMA21, RSI ${rsi.toFixed(1)}, positive momentum; regime ${regime}.`,
-    };
-  }
-
-  if (ema8 < ema21 && price < ema8 && rsi >= 26 && rsi <= 50 && momentum < -0.001) {
-    const strength = Math.min(1, 0.55 + spread * 18 + Math.min(Math.abs(momentum), 0.03) * 4);
-    return {
-      bias: "short",
-      strength,
-      reason: `4h downtrend: EMA8 < EMA21, RSI ${rsi.toFixed(1)}, negative momentum; regime ${regime}.`,
-    };
-  }
-
-  return {
-    bias: "flat",
-    strength: 0,
-    reason: `No confirmed 4h setup; RSI ${rsi.toFixed(1)}, regime ${regime}.`,
-  };
+  return neutral("No confirmed midpoint-band setup");
 }
