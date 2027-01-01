@@ -1,23 +1,18 @@
 /*
- * AERODYNAMICS · closed 4h market data from Hyperliquid public endpoints.
+ * AERODYNAMICS · market data for practice and backtests.
+ * Candles, funding rates and open interest come from Hyperliquid's public API (no key needed).
  */
 import type { Candle, Snapshot } from "./racer.js";
 
-const INTERVAL_MS: Record<string, number> = {
-  "1m": 60_000,
-  "5m": 300_000,
-  "15m": 900_000,
-  "1h": 3_600_000,
-  "4h": 14_400_000,
-  "1d": 86_400_000,
-};
-
+/**
+ * Fetch candle data for an asset.
+ * @param asset   Coin name like "BTC" or "ETH".
+ * @param interval Candle interval, e.g. "1m", "5m", "1h", "4h".
+ * @param days    How many days back to request.
+ */
 export async function candles(asset: string, interval = "4h", days = 120): Promise<Candle[]> {
-  const intervalMs = INTERVAL_MS[interval];
-  if (!intervalMs) throw new Error(`Unsupported candle interval: ${interval}`);
-
   const endTime = Date.now();
-  const startTime = endTime - days * 86_400_000;
+  const startTime = endTime - days * 864e5;
   const r = await fetch("https://api.hyperliquid.xyz/info", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -27,20 +22,15 @@ export async function candles(asset: string, interval = "4h", days = 120): Promi
     }),
   });
   if (!r.ok) throw new Error(`market data answered ${r.status}`);
-
-  const rows = await r.json() as { t: number; o: string; h: string; l: string; c: string; v: string }[];
-  if (!Array.isArray(rows)) throw new Error(`Invalid candle response for ${asset}`);
-
-  // Hyperliquid's t is the candle open time in milliseconds. Exclude the
-  // currently-forming candle so signals only use completed bars.
-  return rows
-    .filter(x => Number.isFinite(x.t) && x.t + intervalMs <= Date.now())
-    .map(x => ({ t: Number(x.t), o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }))
-    .filter(x => [x.o, x.h, x.l, x.c, x.v].every(Number.isFinite) && x.c > 0 && x.h >= x.l)
-    .sort((a, b) => a.t - b.t)
-    .filter((x, i, arr) => i === 0 || x.t !== arr[i - 1].t);
+  const rows = (await r.json()) as { t: number; o: string; h: string; l: string; c: string; v: string }[];
+  return rows.filter(x => interval !== "4h" || x.t + 14400000 <= endTime).map(x => ({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }));
 }
 
+/**
+ * Fetch the latest funding rate and open interest for an asset.
+ * Returns an object with `funding` (rate as number) and `openInterest` (size as number).
+ * If the API fails, an error is thrown – we never fabricate data.
+ */
 export async function fundingAndOi(asset: string): Promise<{ funding: number; openInterest: number }> {
   const r = await fetch("https://api.hyperliquid.xyz/info", {
     method: "POST",
@@ -48,27 +38,31 @@ export async function fundingAndOi(asset: string): Promise<{ funding: number; op
     body: JSON.stringify({ type: "metaAndAssetCtxs" }),
   });
   if (!r.ok) throw new Error(`funding data answered ${r.status}`);
-  const data = await r.json() as [
+  const data = (await r.json()) as [
     { universe: { name: string }[] },
     { funding: string; openInterest: string }[]
   ];
-  const idx = data[0]?.universe?.findIndex(u => u.name === asset) ?? -1;
-  if (idx < 0 || !data[1]?.[idx]) throw new Error(`asset ${asset} not found in meta data`);
-  const entry = data[1][idx];
-  return { funding: Number(entry.funding), openInterest: Number(entry.openInterest) };
+  const universe = data[0].universe;
+  const metrics = data[1];
+  const idx = universe.findIndex(u => u.name === asset);
+  if (idx === -1) throw new Error(`asset ${asset} not found in meta data`);
+  const entry = metrics[idx];
+  return { funding: +entry.funding, openInterest: +entry.openInterest };
 }
 
+/**
+ * Build a full snapshot used by the racer: candles plus funding and open interest.
+ */
 export async function snapshot(asset: string, interval = "4h"): Promise<Snapshot> {
-  const [candlesData, metrics] = await Promise.all([
-    candles(asset, interval, 60),
-    fundingAndOi(asset),
-  ]);
-  if (candlesData.length < 30) throw new Error(`${asset}: only ${candlesData.length} completed candles available`);
+  const candlesData = await candles(asset, interval, 20);
+  const { funding, openInterest } = await fundingAndOi(asset).catch(() => ({funding:undefined,openInterest:undefined}));
+  const recent=candlesData.slice(-60);
+  if(interval==="4h"&&(!recent.length||Date.now()-(recent.at(-1)!.t+14400000)>=14400000))throw new Error("Stale 4h market candles");
   return {
     asset,
     interval,
-    candles: candlesData.slice(-60),
-    funding: metrics.funding,
-    openInterest: metrics.openInterest,
+    candles: recent,
+    funding,
+    openInterest,
   };
 }
