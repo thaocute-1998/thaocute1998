@@ -19,7 +19,7 @@ if (!key) throw new Error("RACER_KEY or AGENT_KEY is missing: the private key of
 const me = account(key);
 const held: Record<string, number> = {};
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-console.log(`Racer ${me.address} on the grid · markets ${MARKETS.join(", ")} · every ${EVERY_MINUTES} min`);
+console.log(`Racer ${me.address} on the grid · markets ${MARKETS.join(", ")} · 4h · every ${EVERY_MINUTES} min`);
 
 // the heartbeat: tells the Arena the racer is running (and why it did not trade, if something failed),
 // so the Arena page can show it next to your racer's name
@@ -30,6 +30,7 @@ async function ping(status: string) {
     const r = await fetch(ARENA, { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "ping", racer: me.address, ts, status: status.slice(0, 160), signature: signMessage(me, message) }) });
     if (!r.ok) { const j = await r.json().catch(() => ({})) as { error?: string }; console.log(`Arena: ${j.error ?? r.status}`); }
+    else console.log(`Heartbeat: ${status}`);
   } catch (e) { console.log(`Arena not reachable: ${(e as Error).message}`); }
 }
 
@@ -39,7 +40,20 @@ async function send(market: string, target: number, reason: string) {
   const r = await fetch(ARENA, { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action: "order", racer: me.address, market, target, ts, reason, signature: signMessage(me, message) }) });
   const j = await r.json().catch(() => ({})) as { error?: string; fill?: { price: number; equity: number } };
-  if (!r.ok) { console.log(`${market}: not executed · ${j.error ?? r.status}`); return false; }
+  const error = String(j.error ?? "").trim();
+  if (error.toLowerCase().replace(/\.$/, "") ===
+      "nothing to change: the racer already holds that position") {
+    console.log(`${market}: target already held on Arena (${target}).`);
+    return true;
+  }
+  if (!r.ok || error) {
+    console.log(`${market}: not executed · ${error || r.status}`);
+    return false;
+  }
+  if (!Number.isFinite(j.fill?.price) || !Number.isFinite(j.fill?.equity)) {
+    console.log(`${market}: missing fill confirmation.`);
+    return false;
+  }
   console.log(`${market}: now ${target > 0 ? "long" : target < 0 ? "short" : "flat"} ${Math.abs(target)} at ${j.fill?.price} · equity ${j.fill?.equity}`);
   return true;
 }
@@ -49,14 +63,31 @@ for (;;) {
   let problem = "";
   for (const market of MARKETS) {
     try {
-      const d = await decide(await snapshot(market));
+      const d = await decide(await snapshot(market, "4h"));
       const target = targetForDecision(d, held[market]);
-      if (target === null) { console.log(market + ": HOLD · " + d.reason); continue; }
-      if (held[market] === target) continue;
-      if (await send(market, target, d.reason)) held[market] = target;
-      await sleep(61_000);                          // the Arena takes one order a minute
+      console.log(`${market}: 4h | signal=${d.action} | size=${d.size} | target=${target ?? "HOLD"} | ${d.reason}`);
+      if (target === null) {
+        if (d.action === "flat") {
+          problem ||= `${market}: ${d.reason}`;
+          console.log(`${market}: holding existing position; no valid exit.`);
+        } else {
+          console.log(`${market}: rebalance skipped.`);
+        }
+        continue;
+      }
+      if (held[market] === target) {
+        console.log(`${market}: unchanged, no order needed.`);
+        continue;
+      }
+      try {
+        if (await send(market, target, d.reason)) held[market] = target;
+        else problem ||= `${market}: order not confirmed`;
+      } finally {
+        await sleep(61_000); // the Arena takes one order a minute
+      }
     } catch (e) { console.log(`${market}: ${(e as Error).message}`); problem ||= `${market}: ${(e as Error).message}`; }
   }
   await ping(problem ? `error: ${problem}` : "ok");
+  console.log(`Next market check in ${EVERY_MINUTES} minutes.`);
   await sleep(EVERY_MINUTES * 60_000);
 }
